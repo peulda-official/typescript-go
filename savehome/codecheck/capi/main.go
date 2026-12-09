@@ -1,7 +1,7 @@
 // C ABI: 앱(iOS Swift, Android JNI)이 부르는 검사기. -buildmode=c-archive로 묶는다(build.sh).
 //
 //	int   savehome_codecheck_init(const char *api);   // sandbox-api.d.ts 내용. 0이면 성공
-//	char *savehome_codecheck(const char *code, const char *snapshot, int lineOffset);
+//	char *savehome_codecheck(const char *code, int lineOffset);
 //	      // 문제가 없거나 검사기를 못 쓰면 "", 있으면 모델에 돌려줄 글(FormatProblems). savehome_codecheck_free로 푼다
 //	void  savehome_codecheck_free(char *p);
 //
@@ -43,7 +43,7 @@ func savehome_codecheck_init(api *C.char) (status C.int) {
 }
 
 //export savehome_codecheck
-func savehome_codecheck(code, snapshot *C.char, lineOffset C.int) (out *C.char) {
+func savehome_codecheck(code *C.char, lineOffset C.int) (out *C.char) {
 	mu.Lock()
 	defer mu.Unlock()
 	text := ""
@@ -58,11 +58,7 @@ func savehome_codecheck(code, snapshot *C.char, lineOffset C.int) (out *C.char) 
 			return
 		}
 		source := C.GoString(code)
-		snap := ""
-		if snapshot != nil {
-			snap = C.GoString(snapshot)
-		}
-		if problems := checker.Check(source, snap); len(problems) > 0 {
+		if problems := checker.Check(source); len(problems) > 0 {
 			text = codecheck.FormatProblems(source, problems, int(lineOffset))
 		}
 	}()

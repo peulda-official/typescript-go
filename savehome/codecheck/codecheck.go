@@ -1,10 +1,9 @@
 // Package codecheck: 집지켜 에이전트가 쓴 exec 코드(run_code)를 기기에서 실행하기 전에 TypeScript 7로 검사한다.
 //
 // 앱(iOS·Android)이 이 패키지를 C 라이브러리(capi)로 묶어 쓴다. 웹(Web Worker)·서버에 있던 검사기(checker.ts)를 옮긴 것으로
-// 잡는 것과 모델에 돌려주는 글은 같다:
+// 타입 검사만 한다(우리 코드는 TypeScript 진단을 번호로 거르는 것뿐, AST를 직접 다루지 않는다). 잡는 것:
 //   - await를 빠뜨려 Promise를 값처럼 쓰는 코드(조용히 틀리는 비교·조건 포함)
 //   - 샌드박스에 없는 메서드, 없는 역할(AriaRole)
-//   - 직전 스냅샷의 ref 번호(e93)를 순번으로 읽은 nth(92)·nth(93)(틀려도 오류 없이 다른 줄을 누른다)
 //
 // 타입은 앱이 넘기는 sandbox-api.d.ts(앱 버전에 묶인 샌드박스 API)와 여기 묶은 lib ES2022뿐이다(DOM 없음).
 package codecheck
@@ -16,7 +15,6 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"unicode/utf16"
 
 	"github.com/microsoft/typescript-go/internal/ast"
 	"github.com/microsoft/typescript-go/internal/compiler"
@@ -50,7 +48,7 @@ type Problem struct {
 	Line int `json:"line"`
 	// 1부터, UTF-16 단위(JS 검사기와 같다)
 	Column int `json:"column"`
-	// "TS2339" 같은 TS 진단 번호 또는 "ref-nth"
+	// "TS2339" 같은 TS 진단 번호
 	Code    string `json:"code"`
 	Message string `json:"message"`
 }
@@ -134,10 +132,47 @@ func relevant(code int32, message string) bool {
 	return false
 }
 
-// Check: 문제가 없으면 빈 목록. snapshot은 이 대화에서 마지막으로 본 스냅샷 글(ref 번호를 nth로 바꾼 코드를 잡는다, 없으면 "").
-// 문법 오류·빈 코드는 막지 않는다(기기가 실행하며 위치와 함께 알려 준다).
-func (c *Checker) Check(code, snapshot string) []Problem {
+// 검사하지 않고 넘기는 코드(막지 않는다). TypeScript 검사는 한 식 안에서는 멈출 수 없고(취소는 문장 사이에서만 본다),
+// 깊게 중첩한 배열·객체 리터럴은 타입 추론이 급격히 느려진다(이 Mac: 깊이 100 3ms, 200 1.4초, 400 32초).
+// 모델이 쓰는 코드는 이보다 훨씬 얕고 짧다.
+const (
+	MaxNesting   = 64
+	MaxCodeBytes = 256 << 10
+)
+
+// Skip: 검사하지 않고 넘길 코드면 그 까닭, 아니면 ""
+func Skip(code string) string {
 	if strings.TrimSpace(code) == "" {
+		return "empty"
+	}
+	if len(code) > MaxCodeBytes {
+		return "too long"
+	}
+	if nesting(code) > MaxNesting {
+		return "too deep"
+	}
+	return ""
+}
+
+// nesting: 괄호((, [, {, ${)가 가장 깊이 겹친 수. 문자열·주석 안의 괄호도 센다(많이 세면 검사를 건너뛸 뿐이다).
+func nesting(code string) int {
+	depth, deepest := 0, 0
+	for i := 0; i < len(code); i++ {
+		switch code[i] {
+		case '(', '[', '{':
+			depth++
+			deepest = max(deepest, depth)
+		case ')', ']', '}':
+			depth = max(depth-1, 0)
+		}
+	}
+	return deepest
+}
+
+// Check: 문제가 없으면 빈 목록. 문법 오류·빈 코드는 막지 않는다(기기가 실행하며 위치와 함께 알려 준다).
+// Skip이 까닭을 주는 코드도 검사하지 않는다.
+func (c *Checker) Check(code string) []Problem {
+	if Skip(code) != "" {
 		return []Problem{}
 	}
 	text := prefix + code + suffix
@@ -146,16 +181,16 @@ func (c *Checker) Check(code, snapshot string) []Problem {
 	c.program = next
 	file := c.program.GetSourceFile(codePath)
 	found := []Problem{}
-	// ref를 nth로 바꾼 코드만 찾으니, nth가 없으면 스냅샷을 읽지 않는다.
-	if strings.Contains(code, "nth") {
-		found = append(found, refAsNth(file, SnapshotRefs(snapshot))...)
-	}
 	for _, d := range c.semantic() {
 		if d.File() == nil {
 			continue
 		}
 		message := diagnosticwriter.FlattenDiagnosticMessage(diagnosticwriter.WrapASTDiagnostic(d), " ", locale.Default)
 		if !relevant(d.Code(), message) {
+			continue
+		}
+		// 코드가 감싸기를 닫아 버리면(`}` 등) 진단이 감싸기에 붙는다. 사용자 코드 밖은 버린다(문법 오류는 기기가 알려 준다)
+		if d.Pos() < len(prefix) || d.Pos() > len(prefix)+len(code) {
 			continue
 		}
 		line, column := position(file, d.Pos())
@@ -167,220 +202,6 @@ func (c *Checker) Check(code, snapshot string) []Problem {
 func position(file *ast.SourceFile, pos int) (line, column int) {
 	l, ch := scanner.GetECMALineAndUTF16CharacterOfPosition(file, pos)
 	return l, int(ch) + 1
-}
-
-// 스냅샷 한 줄: `  - link "청약하기" [ref=e93]` (프레임 안은 ref=f1:e3)
-var (
-	snapshotLine = regexp.MustCompile(`^(\s*)- ([\w-]+)(?: "((?:[^"\\]|\\.)*)")?.*\[ref=((?:f\d+:)?e(\d+))\]`)
-	rowLine      = regexp.MustCompile(`^\s*- row:`)
-	textLine     = regexp.MustCompile(`^\s*- (?:text: |[\w-]+ )"((?:[^"\\]|\\.)*)"`)
-	leadingSpace = regexp.MustCompile(`^\s*`)
-)
-
-// SnapshotRef: 스냅샷의 ref 한 줄
-type SnapshotRef struct {
-	Ref  string
-	Role string
-	Name string
-	Line string
-	// ref 줄의 부모가 `- row:`이면 그 줄 묶음의 글자
-	Row string
-}
-
-// rowText: lines[start]가 `- row:`이면 그 아래(들여쓰기가 더 깊은) 줄들의 글자(text·이름)를 이어 붙인다.
-func rowText(lines []string, indents []int, start int) string {
-	if !rowLine.MatchString(lines[start]) {
-		return ""
-	}
-	own := indents[start]
-	var parts []string
-	for i := start + 1; i < len(lines) && indents[i] > own; i++ {
-		if m := textLine.FindStringSubmatch(lines[i]); m != nil && m[1] != "" {
-			parts = append(parts, m[1])
-		}
-	}
-	return sliceUTF16(strings.Join(parts, " · "), 200)
-}
-
-// Refs: 스냅샷의 ref들. 번호로 찾고, 스냅샷 순서(처음 나온 줄 순서)도 둔다.
-type Refs struct {
-	byNumber map[int]SnapshotRef
-	order    []int
-}
-
-func (r Refs) Get(number int) (SnapshotRef, bool) {
-	entry, ok := r.byNumber[number]
-	return entry, ok
-}
-
-func (r Refs) Len() int { return len(r.order) }
-
-// SnapshotRefs: 스냅샷 글에서 ref 번호 → ref. 부모는 들여쓰기 스택으로 한 번에 찾는다.
-func SnapshotRefs(snapshot string) Refs {
-	refs := map[int]SnapshotRef{}
-	var order []int
-	if !strings.Contains(snapshot, "[ref=") {
-		return Refs{byNumber: refs}
-	}
-	lines := strings.Split(snapshot, "\n")
-	indents := make([]int, len(lines))
-	for i, line := range lines {
-		indents[i] = utf16Len(leadingSpace.FindString(line))
-	}
-	rows := map[int]string{}
-	var stack []int
-	for i, line := range lines {
-		for len(stack) > 0 && indents[stack[len(stack)-1]] >= indents[i] {
-			stack = stack[:len(stack)-1]
-		}
-		parent := 0
-		if len(stack) > 0 {
-			parent = stack[len(stack)-1]
-		}
-		stack = append(stack, i)
-		m := snapshotLine.FindStringSubmatch(line)
-		if m == nil {
-			continue
-		}
-		number, err := strconv.Atoi(m[5])
-		if err != nil {
-			continue
-		}
-		if _, seen := refs[number]; seen {
-			continue
-		}
-		row := ""
-		if i > 0 {
-			var ok bool
-			if row, ok = rows[parent]; !ok {
-				row = rowText(lines, indents, parent)
-				rows[parent] = row
-			}
-		}
-		refs[number] = SnapshotRef{Ref: m[4], Role: m[2], Name: m[3], Line: strings.TrimPrefix(strings.TrimSpace(line), "- "), Row: row}
-		order = append(order, number)
-	}
-	return Refs{byNumber: refs, order: order}
-}
-
-type target struct {
-	role, name *string
-}
-
-func literal(node *ast.Node) *string {
-	if node != nil && ast.IsStringLiteralLike(node) {
-		text := node.Text()
-		return &text
-	}
-	return nil
-}
-
-// chainTarget: locator 사슬(page.getByRole(...).filter(...).nth)에서 마지막으로 찾은 역할·이름(getByText는 글자). 모르는 것은 빠진다.
-func chainTarget(expression *ast.Node) target {
-	for node := expression; ast.IsCallExpression(node) && ast.IsPropertyAccessExpression(node.Expression()); node = node.Expression().Expression() {
-		method := node.Expression().Name().Text()
-		args := node.Arguments()
-		var first, second *ast.Node
-		if len(args) > 0 {
-			first = args[0]
-		}
-		if len(args) > 1 {
-			second = args[1]
-		}
-		switch method {
-		case "getByRole":
-			var name *string
-			if second != nil && ast.IsObjectLiteralExpression(second) {
-				for _, p := range second.Properties() {
-					if ast.IsPropertyAssignment(p) && p.Name() != nil && p.Name().Text() == "name" {
-						name = literal(p.Initializer())
-					}
-				}
-			}
-			return target{role: literal(first), name: name}
-		case "getByText":
-			return target{name: literal(first)}
-		case "locator", "getByLabel", "getByPlaceholder", "frameLocator":
-			return target{}
-		}
-	}
-	return target{}
-}
-
-// refAsNth: nth(숫자)가 직전 스냅샷의 ref 번호를 순번으로 바꾼 것처럼 보이면 문제
-func refAsNth(file *ast.SourceFile, refs Refs) []Problem {
-	if refs.Len() == 0 || file == nil {
-		return nil
-	}
-	var found []Problem
-	var visit func(node *ast.Node) bool
-	visit = func(node *ast.Node) bool {
-		if ast.IsCallExpression(node) && ast.IsPropertyAccessExpression(node.Expression()) &&
-			node.Expression().Name().Text() == "nth" && len(node.Arguments()) == 1 && ast.IsNumericLiteral(node.Arguments()[0]) {
-			arg := node.Arguments()[0]
-			index, err := strconv.ParseFloat(arg.Text(), 64)
-			// nth(0)·nth(1)은 흔한 정상 코드이고 e1·e2는 어느 스냅샷에나 있다.
-			if err == nil && index == float64(int(index)) && index >= 2 {
-				if p, ok := checkNth(file, arg, int(index), chainTarget(node.Expression().Expression()), refs); ok {
-					found = append(found, p)
-				}
-			}
-		}
-		node.ForEachChild(visit)
-		return false
-	}
-	file.AsNode().ForEachChild(visit)
-	return found
-}
-
-func checkNth(file *ast.SourceFile, arg *ast.Node, index int, t target, refs Refs) (Problem, bool) {
-	fits := func(entry SnapshotRef) bool {
-		return (t.role == nil || entry.Role == *t.role) &&
-			(t.name == nil || strings.Contains(entry.Name, *t.name)) &&
-			(t.role != nil || t.name != nil || index >= 10)
-	}
-	var hits []SnapshotRef
-	for _, n := range []int{index + 1, index} {
-		if entry, ok := refs.Get(n); ok && fits(entry) {
-			hits = append(hits, entry)
-		}
-	}
-	if len(hits) == 0 {
-		return Problem{}, false
-	}
-	// 스냅샷 순서로 index번째 후보가 바로 그 ref면 nth가 맞게 고른다(작은 화면에서 번호가 우연히 겹친 경우).
-	if t.role != nil || t.name != nil {
-		var listed []SnapshotRef
-		for _, n := range refs.order {
-			if entry := refs.byNumber[n]; fits(entry) {
-				listed = append(listed, entry)
-			}
-		}
-		if index < len(listed) {
-			for _, h := range hits {
-				if h.Ref == listed[index].Ref {
-					return Problem{}, false
-				}
-			}
-		}
-	}
-	first := hits[0]
-	seen := make([]string, len(hits))
-	for i, h := range hits {
-		seen[i] = h.Ref + " = " + h.Line
-		if h.Row != "" {
-			seen[i] += ` (row: "` + h.Row + `")`
-		}
-	}
-	line, column := position(file, scanner.GetTokenPosOfNode(arg, file, false))
-	return Problem{
-		Line:   line,
-		Column: column,
-		Code:   "ref-nth",
-		Message: fmt.Sprintf("nth(%d) looks like a snapshot ref read as a position. The last snapshot has %s. ", index, strings.Join(seen, "; ")) +
-			fmt.Sprintf("A ref number is not a position: nth(%d) is match #%d on the whole page, usually a different row, and it clicks without any error. ", index, index+1) +
-			fmt.Sprintf("Use the ref you saw: page.locator('%s').click(), or scope to the row: page.getByRole('row').filter({ hasText: '<text in that row>' }).getByRole('%s', { name: '%s' }).", first.Ref, first.Role, strings.ReplaceAll(first.Name, "'", `\'`)),
-	}, true
 }
 
 // FormatProblems: 검사가 막았을 때 모델에 돌려줄 글. 'Code check failed before running'으로 시작해야 한다(agent-server가 이 글을
@@ -406,8 +227,6 @@ func FormatProblems(code string, problems []Problem, lineOffset int) string {
 	b.WriteString("Fix the code and call exec again.")
 	return b.String()
 }
-
-func utf16Len(s string) int { return len(utf16.Encode([]rune(s))) }
 
 // sliceUTF16: JS의 s.slice(0, n)처럼 UTF-16 단위로 자른다(서로게이트 쌍 가운데서 자르지 않게 한 글자 덜 자를 수 있다)
 func sliceUTF16(s string, n int) string {

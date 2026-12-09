@@ -13,11 +13,10 @@ func testInit(api string) int {
 	return int(savehome_codecheck_init(s))
 }
 
-func testCheck(code, snapshot string, lineOffset int) string {
-	c, s := C.CString(code), C.CString(snapshot)
+func testCheck(code string, lineOffset int) string {
+	c := C.CString(code)
 	defer C.free(unsafe.Pointer(c))
-	defer C.free(unsafe.Pointer(s))
-	out := savehome_codecheck(c, s, C.int(lineOffset))
+	out := savehome_codecheck(c, C.int(lineOffset))
 	defer savehome_codecheck_free(out)
 	return C.GoString(out)
 }

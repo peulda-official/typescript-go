@@ -2,7 +2,6 @@ package codecheck
 
 import (
 	"os"
-	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -15,7 +14,7 @@ var (
 	checker *Checker
 )
 
-func check(t *testing.T, code, snapshot string) []Problem {
+func check(t *testing.T, code string) []Problem {
 	t.Helper()
 	once.Do(func() {
 		api, err := os.ReadFile("testdata/sandbox-api.d.ts")
@@ -26,15 +25,13 @@ func check(t *testing.T, code, snapshot string) []Problem {
 			t.Fatal(err)
 		}
 	})
-	return checker.Check(code, snapshot)
+	return checker.Check(code)
 }
 
-func codes(t *testing.T, code string) []string { return codesWith(t, code, "") }
-
-func codesWith(t *testing.T, code, snapshot string) []string {
+func codes(t *testing.T, code string) []string {
 	t.Helper()
 	out := []string{}
-	for _, p := range check(t, code, snapshot) {
+	for _, p := range check(t, code) {
 		out = append(out, p.Code)
 	}
 	return out
@@ -46,7 +43,7 @@ func expect(t *testing.T, code string, want ...string) {
 		want = []string{}
 	}
 	if got := codes(t, code); !slices.Equal(got, want) {
-		t.Errorf("%s\n  got %v, want %v\n  %v", code, got, want, check(t, code, ""))
+		t.Errorf("%s\n  got %v, want %v\n  %v", code, got, want, check(t, code))
 	}
 }
 
@@ -59,7 +56,7 @@ func TestPageURLIsSync(t *testing.T) {
 
 func TestMissingAwait(t *testing.T) {
 	code := "const tabs = context.pages(); const p = tabs.find((x) => x.url().includes('addrSrch_pop'));"
-	problems := check(t, code, "")
+	problems := check(t, code)
 	if len(problems) != 1 || problems[0].Code != "TS2339" || problems[0].Line != 1 {
 		t.Fatalf("%v", problems)
 	}
@@ -128,75 +125,8 @@ func TestValidCode(t *testing.T) {
 	expect(t, "if (page.evaluate(() => true)) console.log('missing await');", "TS2801")
 }
 
-// #181: 스냅샷 ref(e93)를 순번으로 읽어 nth(92)로 누르면 다른 줄이 눌린다.
-var list = strings.Join([]string{
-	"- row:",
-	`  - text: "공급구분 : 일반 [B동] (39A) - 서울특별시 관악구 신림로21길 79 공급호수 : 2"`,
-	`  - link "청약하기" [ref=e92]`,
-	"- row:",
-	`  - text: "공급구분 : 일반 [STAY온 II] (26B) - 서울특별시 관악구 남부순환로 1519 공급호수 : 4"`,
-	`  - link "청약하기" [ref=e93]`,
-	`- link "다음" [ref=e94]`,
-}, "\n")
-
-func TestRefAsNth(t *testing.T) {
-	for _, code := range []string{
-		"await page.getByRole('link', { name: '청약하기' }).nth(92).click();",
-		"await page.getByRole('link', { name: '청약하기' }).nth(93).click();",
-		"await page.getByText('청약하기').nth(92).click();",
-		"await page.locator('a').nth(92).click();",
-	} {
-		if got := codesWith(t, code, list); !slices.Equal(got, []string{"ref-nth"}) {
-			t.Errorf("%s: %v", code, got)
-		}
-	}
-	code := "const b = page.getByRole('link', { name: '청약하기' });\nawait b.nth(92).click();"
-	problems := check(t, code, list)
-	if len(problems) != 1 || problems[0].Line != 2 || problems[0].Column != 13 {
-		t.Fatalf("%+v", problems)
-	}
-	text := FormatProblems(code, problems, 3)
-	for _, re := range []string{
-		`- exec line 5, column 13: `,
-		`\(ref-nth\)`,
-		`e93 = link "청약하기" \[ref=e93\] \(row: "공급구분 : 일반 \[STAY온 II\]`,
-		`page\.locator\('e93'\)\.click\(\)`,
-		`  > await b\.nth\(92\)\.click\(\);`,
-	} {
-		if !regexp.MustCompile(re).MatchString(text) {
-			t.Errorf("missing %s in\n%s", re, text)
-		}
-	}
-}
-
-func TestNthLeftAlone(t *testing.T) {
-	for _, code := range []string{
-		"await page.getByRole('link', { name: '청약하기' }).nth(1).click();",
-		"await page.getByRole('link', { name: '청약하기' }).nth(40).click();",
-		"await page.getByRole('button', { name: '청약하기' }).nth(92).click();",
-		"await page.locator('e93').click();",
-		"const i = 92; await page.getByRole('link', { name: '청약하기' }).nth(i).click();",
-		"await page.getByRole('row').filter({ hasText: 'STAY온 II' }).getByRole('link', { name: '청약하기' }).click();",
-	} {
-		if got := codesWith(t, code, list); len(got) != 0 {
-			t.Errorf("%s: %v", code, got)
-		}
-	}
-	if got := codes(t, "await page.getByRole('link', { name: '청약하기' }).nth(92).click();"); len(got) != 0 {
-		t.Errorf("no snapshot: %v", got)
-	}
-	small := "- button \"선택\" [ref=e1]\n- button \"선택\" [ref=e2]\n- button \"선택\" [ref=e3]"
-	if got := codesWith(t, "await page.getByRole('button', { name: '선택' }).nth(2).click();", small); len(got) != 0 {
-		t.Errorf("small: %v", got)
-	}
-	mixed := "- link \"홈\" [ref=e1]\n- button \"선택\" [ref=e2]\n- button \"선택\" [ref=e3]"
-	if got := codesWith(t, "await page.getByRole('button', { name: '선택' }).nth(2).click();", mixed); !slices.Equal(got, []string{"ref-nth"}) {
-		t.Errorf("mixed: %v", got)
-	}
-}
-
 func TestColumnIsUTF16(t *testing.T) {
-	problems := check(t, "const s = '가나다'; await page.waitForSelector(s);", "")
+	problems := check(t, "const s = '가나다'; await page.waitForSelector(s);")
 	if len(problems) != 1 || problems[0].Column != 29 {
 		t.Fatalf("%+v", problems)
 	}
@@ -206,6 +136,6 @@ func BenchmarkCheck(b *testing.B) {
 	api, _ := os.ReadFile("testdata/sandbox-api.d.ts")
 	c, _ := New(string(api))
 	for i := 0; b.Loop(); i++ {
-		c.Check("const tabs = context.pages(); const p = tabs.find((x) => x.url().includes('a'));", "")
+		c.Check("const tabs = context.pages(); const p = tabs.find((x) => x.url().includes('a'));")
 	}
 }
