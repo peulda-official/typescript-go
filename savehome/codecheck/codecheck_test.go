@@ -64,7 +64,7 @@ func TestMissingAwait(t *testing.T) {
 		t.Fatalf("%v", problems)
 	}
 	text := FormatProblems(code, problems, 0)
-	for _, want := range []string{"nothing ran on the device", "await them first", "page.url() is synchronous", `// @exec: {"language": "js"}`} {
+	for _, want := range []string{"nothing ran on the device", "await them first", "page.url() is synchronous"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("missing %q in %s", want, text)
 		}

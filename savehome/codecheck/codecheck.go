@@ -403,7 +403,7 @@ func FormatProblems(code string, problems []Problem, lineOffset int) string {
 	if promise {
 		b.WriteString("Browser calls such as page.title(), page.snapshot(), context.pages() and locator reads return Promises: await them first, e.g. `const tabs = await context.pages();` or `const title = await page.title();`. page.url() is synchronous (a string, like Playwright): `tabs.find((t) => t.url().includes('…'))`.\n")
 	}
-	b.WriteString("Fix the code and call exec again. Only if you are sure this check is wrong (the sandbox really has that API), start the input with `// @exec: {\"language\": \"js\"}` to run it without the check.")
+	b.WriteString("Fix the code and call exec again.")
 	return b.String()
 }
 
